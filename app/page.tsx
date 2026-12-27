@@ -1,4 +1,4 @@
-use client";
+"use client";
 
 import React, { useState, useRef, useEffect, Suspense } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
@@ -605,8 +605,8 @@ export default function NorahBoutique3D() {
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1
-                  label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-amber-500 bg-amber-50/60 text-amber-800 text-xs font-medium cursor-pointer hover:bg-amber-50">
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-amber-500 bg-amber-50/60 text-amber-800 text-xs font-medium cursor-pointer hover:bg-amber-50">
                       <Upload className="w-3.5 h-3.5" />
                       <span>
                         {newImage ? "Photo Selected ✓" : "Upload Transparent PNG"}
