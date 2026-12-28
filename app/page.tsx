@@ -14,6 +14,13 @@ import {
 import * as THREE from "three";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
+import { initializeApp, getApps, getApp } from "firebase/app";
+import {
+  getFirestore,
+  doc as firestoreDoc,
+  onSnapshot,
+  setDoc,
+} from "firebase/firestore";
 import {
   Sparkles,
   X,
@@ -28,6 +35,25 @@ import {
   Check,
   MessageCircle,
 } from "lucide-react";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBDqjzx6qGWOC6793RnK9XGggCQIbLu36U",
+  authDomain: "norah-boutique-9f76f.firebaseapp.com",
+  projectId: "norah-boutique-9f76f",
+  storageBucket: "norah-boutique-9f76f.firebasestorage.app",
+  messagingSenderId: "718067810733",
+  appId: "1:718067810733:web:64dc7921a6c36fd16d2124",
+};
+
+// Firestore document that holds the live dress list: boutique/simulator3d
+function getBoutiqueDocRef() {
+  const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+  return firestoreDoc(getFirestore(app), "boutique", "simulator3d");
+}
+
+const LOCAL_CACHE_KEY = "norah_boutique_items_v2";
+// Firestore documents are capped at 1 MiB; keep a safety margin
+const MAX_DOC_BYTES = 950_000;
 
 interface StoreItem {
   id: number;
@@ -70,6 +96,15 @@ const DEFAULT_ITEMS: StoreItem[] = [
 ];
 
 const ADMIN_PIN = "884825";
+
+function writeLocalCache(items: StoreItem[]) {
+  try {
+    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(items));
+  } catch (e) {
+    console.warn("Local cache write failed", e);
+  }
+}
+
 function TexturedDressPlane({
   imageUrl,
   isSelected,
@@ -164,6 +199,7 @@ function PlaceholderGarment({
     </RoundedBox>
   );
 }
+
 function DressDisplay({
   item,
   position,
@@ -264,6 +300,7 @@ function DressDisplay({
     </group>
   );
 }
+
 export default function NorahBoutique3D() {
   const [items, setItems] = useState<StoreItem[]>(DEFAULT_ITEMS);
   const [selectedItem, setSelectedItem] = useState<StoreItem | null>(null);
@@ -278,26 +315,66 @@ export default function NorahBoutique3D() {
   const [newStock, setNewStock] = useState("");
   const [newImage, setNewImage] = useState("");
 
+  // Real-time sync: localStorage gives an instant first paint,
+  // then Firestore's onSnapshot keeps every device in sync.
   useEffect(() => {
-    const saved = localStorage.getItem("norah_boutique_items_v2");
-    if (saved) {
-      try {
+    let fallback: StoreItem[] = DEFAULT_ITEMS;
+    try {
+      const saved = localStorage.getItem(LOCAL_CACHE_KEY);
+      if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setItems(parsed);
+          fallback = parsed;
         }
-      } catch (e) {
-        console.error("Failed to load saved items", e);
       }
+    } catch (e) {
+      console.error("Failed to load local fallback", e);
     }
+    setItems(fallback);
+
+    const ref = getBoutiqueDocRef();
+    const unsubscribe = onSnapshot(
+      ref,
+      (snap) => {
+        if (snap.exists()) {
+          const remote = snap.data()?.items;
+          if (Array.isArray(remote)) {
+            setItems(remote as StoreItem[]);
+            writeLocalCache(remote as StoreItem[]);
+          }
+        } else if (!snap.metadata.fromCache) {
+          // Only seed the cloud document after confirming it truly doesn't exist
+          setDoc(ref, { items: fallback }).catch((e) =>
+            console.error("Failed to seed Firestore document", e)
+          );
+        }
+      },
+      (error) => {
+        console.error("Firestore sync error", error);
+      }
+    );
+
+    return () => unsubscribe();
   }, []);
 
-  const saveItems = (updated: StoreItem[]) => {
+  const saveItems = async (updated: StoreItem[]): Promise<boolean> => {
+    const bytes = new TextEncoder().encode(JSON.stringify(updated)).length;
+    if (bytes > MAX_DOC_BYTES) {
+      alert(
+        "Photos are too large to sync. Please use smaller PNG images. (ദയവായി ചെറിയ സൈസുള്ള PNG ഫോട്ടോകൾ ഉപയോഗിക്കുക.)"
+      );
+      return false;
+    }
+
     setItems(updated);
+    writeLocalCache(updated);
     try {
-      localStorage.setItem("norah_boutique_items_v2", JSON.stringify(updated));
+      await setDoc(getBoutiqueDocRef(), { items: updated });
+      return true;
     } catch (e) {
-      alert("Storage full! ദയവായി ചെറിയ സൈസുള്ള PNG ഫോട്ടോകൾ ഉപയോഗിക്കുക.");
+      console.error("Failed to sync dresses to Firestore", e);
+      alert("Could not sync changes to the cloud. Please check your connection and try again.");
+      return false;
     }
   };
 
@@ -326,7 +403,7 @@ export default function NorahBoutique3D() {
     reader.readAsDataURL(file);
   };
 
-  const handleAddItem = (e: React.FormEvent) => {
+  const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName || !newPrice) return;
     const nextItem: StoreItem = {
@@ -338,7 +415,8 @@ export default function NorahBoutique3D() {
       color: "#d97706",
       image: newImage,
     };
-    saveItems([...items, nextItem]);
+    const ok = await saveItems([...items, nextItem]);
+    if (!ok) return;
     setNewName("");
     setNewSku("");
     setNewPrice("");
@@ -382,7 +460,7 @@ export default function NorahBoutique3D() {
     const message = encodeURIComponent(
       `Hello Norah Western Collection! I would like to order:\n*${item.name}* (${item.sku})\nPrice: ₹${item.price}`
     );
-    window.open(`https://wa.me{message}`, "_blank");
+    window.open(`https://wa.me/?text=${message}`, "_blank");
   };
 
   const spacing = 2.6;
@@ -522,6 +600,7 @@ export default function NorahBoutique3D() {
           ))}
         </div>
       </div>
+
       {showAdmin && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden max-h-[90vh] flex flex-col">
@@ -695,10 +774,7 @@ export default function NorahBoutique3D() {
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
-                   </div>
-                      
-                      
-
+                    </div>
                   ))}
                 </div>
               </div>
