@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useRef, useEffect, Suspense } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import {
   OrbitControls,
   Float,
@@ -55,6 +55,11 @@ const LOCAL_CACHE_KEY = "norah_boutique_items_v2";
 // Firestore documents are capped at 1 MiB; keep a safety margin
 const MAX_DOC_BYTES = 950_000;
 
+// Per-photo budget (characters of the data URL) so several dresses fit in one document
+const PHOTO_MAX_CHARS = 350_000;
+// Largest side first; the cleaner steps down only if a photo is too big to sync
+const PHOTO_SIZES = [1400, 1200, 1000, 800];
+
 interface StoreItem {
   id: number;
   sku: string;
@@ -105,6 +110,171 @@ function writeLocalCache(items: StoreItem[]) {
   }
 }
 
+/* ------------------------------------------------------------------
+   Photo cleaning: edge-connected flood fill of near-white background
+   ------------------------------------------------------------------ */
+
+function loadImageFromFile(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not read image"));
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Makes white background pixels transparent.
+ * - Only near-white pixels (R, G, B > 235) that are connected to the image
+ *   border are removed, so white highlights inside the dress are preserved.
+ * - Pixels touching the removed background are feathered and de-whitened
+ *   so the cut edge is smooth with no white halo.
+ */
+function removeWhiteBackground(imageData: ImageData) {
+  const { data, width: w, height: h } = imageData;
+  const total = w * h;
+
+  const isCandidate = new Uint8Array(total);
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const a = data[i + 3];
+    if (a === 0 || (r > 235 && g > 235 && b > 235)) {
+      isCandidate[p] = 1;
+    }
+  }
+
+  // Flood fill from every border pixel through connected candidates
+  const removed = new Uint8Array(total);
+  const stack = new Int32Array(total);
+  let sp = 0;
+  const push = (p: number) => {
+    if (isCandidate[p] && !removed[p]) {
+      removed[p] = 1;
+      stack[sp++] = p;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    push(x);
+    push((h - 1) * w + x);
+  }
+  for (let y = 0; y < h; y++) {
+    push(y * w);
+    push(y * w + w - 1);
+  }
+
+  while (sp > 0) {
+    const p = stack[--sp];
+    const x = p % w;
+    const y = (p - x) / w;
+    if (x > 0) push(p - 1);
+    if (x < w - 1) push(p + 1);
+    if (y > 0) push(p - w);
+    if (y < h - 1) push(p + w);
+  }
+
+  // Make the removed background fully transparent
+  for (let p = 0; p < total; p++) {
+    if (removed[p]) data[p * 4 + 3] = 0;
+  }
+
+  // Anti-aliased edge: soften light pixels that touch the removed background
+  for (let p = 0; p < total; p++) {
+    if (removed[p]) continue;
+
+    const x = p % w;
+    const y = (p - x) / w;
+    const touchesBackground =
+      (x > 0 && removed[p - 1]) ||
+      (x < w - 1 && removed[p + 1]) ||
+      (y > 0 && removed[p - w]) ||
+      (y < h - 1 && removed[p + w]);
+    if (!touchesBackground) continue;
+
+    const i = p * 4;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const whiteness = Math.min(r, g, b);
+    if (whiteness <= 200) continue;
+
+    const t = Math.min(1, Math.max(0, (whiteness - 200) / 35));
+    const alpha = 1 - t;
+    if (alpha <= 0.02) {
+      data[i + 3] = 0;
+      continue;
+    }
+
+    // Remove the white that bleeds through semi-transparent edge pixels
+    const unmix = (c: number) =>
+      Math.min(255, Math.max(0, (c - 255 * (1 - alpha)) / alpha));
+    data[i] = unmix(r);
+    data[i + 1] = unmix(g);
+    data[i + 2] = unmix(b);
+    data[i + 3] = Math.round(alpha * 255);
+  }
+}
+
+/**
+ * Cleans a dress photo and encodes it for Firestore.
+ * Keeps the largest resolution whose encoding fits the per-photo budget:
+ * lossless PNG with alpha first, then WebP with alpha, stepping down in size.
+ * Returns null if nothing fits.
+ */
+async function processDressPhoto(file: File): Promise<string | null> {
+  const img = await loadImageFromFile(file);
+  const srcW = img.naturalWidth;
+  const srcH = img.naturalHeight;
+  if (!srcW || !srcH) throw new Error("Empty image");
+  const srcMax = Math.max(srcW, srcH);
+
+  let previousSide = -1;
+  for (const maxSide of PHOTO_SIZES) {
+    // Skip sizes that would not change the image
+    if (previousSide !== -1 && srcMax <= maxSide) continue;
+    previousSide = maxSide;
+
+    const scale = Math.min(1, maxSide / srcMax);
+    const w = Math.max(1, Math.round(srcW * scale));
+    const h = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("Canvas not supported");
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+
+    const imageData = ctx.getImageData(0, 0, w, h);
+    removeWhiteBackground(imageData);
+    ctx.putImageData(imageData, 0, 0);
+
+    const png = canvas.toDataURL("image/png");
+    if (png.length <= PHOTO_MAX_CHARS) return png;
+
+    const webp = canvas.toDataURL("image/webp", 0.92);
+    if (webp.startsWith("data:image/webp") && webp.length <= PHOTO_MAX_CHARS) {
+      return webp;
+    }
+  }
+
+  return null;
+}
+
 function TexturedDressPlane({
   imageUrl,
   isSelected,
@@ -117,10 +287,21 @@ function TexturedDressPlane({
   onHover: (state: boolean) => void;
 }) {
   const texture = useTexture(imageUrl);
+  const { gl } = useThree();
   const [dimensions, setDimensions] = useState<[number, number]>([1.35, 1.9]);
 
   useEffect(() => {
-    if (texture && texture.image) {
+    if (!texture) return;
+
+    // Ultra-sharp sampling: max anisotropy, mipmapped minification, linear magnification
+    const maxAniso = gl.capabilities.getMaxAnisotropy();
+    texture.anisotropy = Math.min(16, maxAniso);
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = true;
+    texture.colorSpace = THREE.SRGBColorSpace;
+
+    if (texture.image) {
       const img = texture.image as HTMLImageElement;
       if (img.width && img.height) {
         const aspect = img.width / img.height;
@@ -128,10 +309,9 @@ function TexturedDressPlane({
         const calculatedWidth = Math.min(Math.max(targetHeight * aspect, 0.85), 1.85);
         setDimensions([calculatedWidth, targetHeight]);
       }
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.needsUpdate = true;
     }
-  }, [texture]);
+    texture.needsUpdate = true;
+  }, [texture, gl]);
 
   return (
     <mesh
@@ -154,11 +334,12 @@ function TexturedDressPlane({
       <meshStandardMaterial
         map={texture}
         transparent={true}
-        alphaTest={0.08}
+        alphaTest={0.05}
         toneMapped={false}
         roughness={0.65}
         metalness={0.05}
         side={THREE.DoubleSide}
+        depthWrite={true}
       />
     </mesh>
   );
@@ -308,12 +489,19 @@ export default function NorahBoutique3D() {
   const [isUnlocked, setIsUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState(false);
+  const [processing, setProcessing] = useState(false);
 
   const [newName, setNewName] = useState("");
   const [newSku, setNewSku] = useState("");
   const [newPrice, setNewPrice] = useState("");
   const [newStock, setNewStock] = useState("");
   const [newImage, setNewImage] = useState("");
+
+  // Always holds the latest list, so async handlers never work from a stale copy
+  const itemsRef = useRef<StoreItem[]>(DEFAULT_ITEMS);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
 
   // Real-time sync: localStorage gives an instant first paint,
   // then Firestore's onSnapshot keeps every device in sync.
@@ -361,11 +549,12 @@ export default function NorahBoutique3D() {
     const bytes = new TextEncoder().encode(JSON.stringify(updated)).length;
     if (bytes > MAX_DOC_BYTES) {
       alert(
-        "Photos are too large to sync. Please use smaller PNG images. (ദയവായി ചെറിയ സൈസുള്ള PNG ഫോട്ടോകൾ ഉപയോഗിക്കുക.)"
+        "Photos are too large to sync. Please use smaller images or remove a photo. (ദയവായി ചെറിയ സൈസുള്ള ഫോട്ടോകൾ ഉപയോഗിക്കുക.)"
       );
       return false;
     }
 
+    itemsRef.current = updated;
     setItems(updated);
     writeLocalCache(updated);
     try {
@@ -378,44 +567,58 @@ export default function NorahBoutique3D() {
     }
   };
 
-  const handleImageUpload = (
+  const handleImageUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     itemId?: number
   ) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = "";
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      if (itemId !== undefined) {
-        const updated = items.map((item) =>
-          item.id === itemId ? { ...item, image: result } : item
+    setProcessing(true);
+    try {
+      const cleaned = await processDressPhoto(file);
+      if (!cleaned) {
+        alert(
+          "This photo is too detailed to sync even after compression. Please upload a smaller image."
         );
-        saveItems(updated);
-        if (selectedItem?.id === itemId) {
-          setSelectedItem({ ...selectedItem, image: result });
-        }
-      } else {
-        setNewImage(result);
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+
+      if (itemId !== undefined) {
+        const updated = itemsRef.current.map((item) =>
+          item.id === itemId ? { ...item, image: cleaned } : item
+        );
+        await saveItems(updated);
+        setSelectedItem((prev) =>
+          prev && prev.id === itemId ? { ...prev, image: cleaned } : prev
+        );
+      } else {
+        setNewImage(cleaned);
+      }
+    } catch (err) {
+      console.error("Photo processing failed", err);
+      alert("Could not process this photo. Please try a different image.");
+    } finally {
+      setProcessing(false);
+    }
   };
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName || !newPrice) return;
+    const current = itemsRef.current;
     const nextItem: StoreItem = {
       id: Date.now(),
-      sku: newSku || `NWC-${100 + items.length + 1}`,
+      sku: newSku || `NWC-${100 + current.length + 1}`,
       name: newName,
       price: Number(newPrice),
       stock: Number(newStock) || 5,
       color: "#d97706",
       image: newImage,
     };
-    const ok = await saveItems([...items, nextItem]);
+    const ok = await saveItems([...current, nextItem]);
     if (!ok) return;
     setNewName("");
     setNewSku("");
@@ -425,7 +628,7 @@ export default function NorahBoutique3D() {
   };
 
   const handleDeleteItem = (id: number) => {
-    const updated = items.filter((item) => item.id !== id);
+    const updated = itemsRef.current.filter((item) => item.id !== id);
     saveItems(updated);
     if (selectedItem?.id === id) setSelectedItem(null);
   };
@@ -499,6 +702,7 @@ export default function NorahBoutique3D() {
 
       <Canvas
         shadows
+        dpr={[1, 2]}
         camera={{ position: [0, 1.35, 6.2], fov: 42 }}
         onPointerMissed={() => setSelectedItem(null)}
       >
@@ -685,21 +889,31 @@ export default function NorahBoutique3D() {
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">
-                    <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-amber-500 bg-amber-50/60 text-amber-800 text-xs font-medium cursor-pointer hover:bg-amber-50">
+                    <label
+                      className={`flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-amber-500 bg-amber-50/60 text-amber-800 text-xs font-medium hover:bg-amber-50 ${
+                        processing ? "opacity-60 cursor-wait" : "cursor-pointer"
+                      }`}
+                    >
                       <Upload className="w-3.5 h-3.5" />
                       <span>
-                        {newImage ? "Photo Selected ✓" : "Upload Transparent PNG"}
+                        {processing
+                          ? "Cleaning photo…"
+                          : newImage
+                          ? "Photo Ready ✓"
+                          : "Upload Dress Photo"}
                       </span>
                       <input
                         type="file"
                         accept="image/png,image/webp,image/jpeg"
                         onChange={(e) => handleImageUpload(e)}
+                        disabled={processing}
                         className="hidden"
                       />
                     </label>
                     <button
                       type="submit"
-                      className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-semibold hover:bg-neutral-800"
+                      disabled={processing}
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-semibold hover:bg-neutral-800 disabled:opacity-60"
                     >
                       <Plus className="w-3.5 h-3.5" /> Add Dress
                     </button>
@@ -747,7 +961,11 @@ export default function NorahBoutique3D() {
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <label className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-neutral-100 hover:bg-amber-50 text-neutral-800 hover:text-amber-800 text-[11px] font-medium cursor-pointer border border-neutral-200">
+                        <label
+                          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-neutral-100 hover:bg-amber-50 text-neutral-800 hover:text-amber-800 text-[11px] font-medium border border-neutral-200 ${
+                            processing ? "opacity-60 cursor-wait" : "cursor-pointer"
+                          }`}
+                        >
                           {item.image ? (
                             <>
                               <Check className="w-3 h-3 text-emerald-600" />
@@ -763,6 +981,7 @@ export default function NorahBoutique3D() {
                             type="file"
                             accept="image/png,image/webp,image/jpeg"
                             onChange={(e) => handleImageUpload(e, item.id)}
+                            disabled={processing}
                             className="hidden"
                           />
                         </label>
