@@ -60,6 +60,18 @@ const PHOTO_MAX_CHARS = 350_000;
 // Largest side first; the cleaner steps down only if a photo is too big to sync
 const PHOTO_SIZES = [1400, 1200, 1000, 800];
 
+// Garment geometry: the top edge of each dress sits just under the gold hanger bar
+const HANGER_BAR_Y = 1.98;
+const HANGER_BAR_RADIUS = 0.018;
+const GARMENT_TOP_Y = HANGER_BAR_Y - HANGER_BAR_RADIUS; // 1.962, touching the bar's underside
+const PHOTO_HEIGHT = 1.95;
+const PLACEHOLDER_HEIGHT = 1.75;
+
+// Pure-white threshold: only true background is removed, so pastel and cream fabrics keep their color
+const WHITE_THRESHOLD = 246;
+// Narrow soft edge: pixels between SOFT_EDGE_START and the threshold fade out
+const SOFT_EDGE_START = 238;
+
 interface StoreItem {
   id: number;
   sku: string;
@@ -111,7 +123,7 @@ function writeLocalCache(items: StoreItem[]) {
 }
 
 /* ------------------------------------------------------------------
-   Photo cleaning: edge-connected flood fill of near-white background
+   Photo cleaning: edge-connected flood fill of pure-white background
    ------------------------------------------------------------------ */
 
 function loadImageFromFile(file: File): Promise<HTMLImageElement> {
@@ -131,11 +143,12 @@ function loadImageFromFile(file: File): Promise<HTMLImageElement> {
 }
 
 /**
- * Makes white background pixels transparent.
- * - Only near-white pixels (R, G, B > 235) that are connected to the image
- *   border are removed, so white highlights inside the dress are preserved.
- * - Pixels touching the removed background are feathered and de-whitened
- *   so the cut edge is smooth with no white halo.
+ * Makes pure-white background pixels transparent.
+ * - Only pixels with R, G, B above WHITE_THRESHOLD that are connected to the
+ *   image border are removed, so pastel fabrics and white patterns inside the
+ *   dress are preserved.
+ * - Pixels touching the removed background get a narrow soft edge and are
+ *   de-whitened, so the cut is smooth with no white halo.
  */
 function removeWhiteBackground(imageData: ImageData) {
   const { data, width: w, height: h } = imageData;
@@ -148,7 +161,7 @@ function removeWhiteBackground(imageData: ImageData) {
     const g = data[i + 1];
     const b = data[i + 2];
     const a = data[i + 3];
-    if (a === 0 || (r > 235 && g > 235 && b > 235)) {
+    if (a === 0 || (r > WHITE_THRESHOLD && g > WHITE_THRESHOLD && b > WHITE_THRESHOLD)) {
       isCandidate[p] = 1;
     }
   }
@@ -188,7 +201,7 @@ function removeWhiteBackground(imageData: ImageData) {
     if (removed[p]) data[p * 4 + 3] = 0;
   }
 
-  // Anti-aliased edge: soften light pixels that touch the removed background
+  // Narrow soft edge on light pixels that touch the removed background
   for (let p = 0; p < total; p++) {
     if (removed[p]) continue;
 
@@ -206,9 +219,9 @@ function removeWhiteBackground(imageData: ImageData) {
     const g = data[i + 1];
     const b = data[i + 2];
     const whiteness = Math.min(r, g, b);
-    if (whiteness <= 200) continue;
+    if (whiteness <= SOFT_EDGE_START) continue;
 
-    const t = Math.min(1, Math.max(0, (whiteness - 200) / 35));
+    const t = Math.min(1, Math.max(0, (whiteness - SOFT_EDGE_START) / (WHITE_THRESHOLD - SOFT_EDGE_START)));
     const alpha = 1 - t;
     if (alpha <= 0.02) {
       data[i + 3] = 0;
@@ -288,7 +301,7 @@ function TexturedDressPlane({
 }) {
   const texture = useTexture(imageUrl);
   const { gl } = useThree();
-  const [dimensions, setDimensions] = useState<[number, number]>([1.35, 1.9]);
+  const [dimensions, setDimensions] = useState<[number, number]>([1.35, PHOTO_HEIGHT]);
 
   useEffect(() => {
     if (!texture) return;
@@ -299,15 +312,16 @@ function TexturedDressPlane({
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     texture.magFilter = THREE.LinearFilter;
     texture.generateMipmaps = true;
+    // Photos are sRGB, so decoding them this way keeps their original colors
     texture.colorSpace = THREE.SRGBColorSpace;
 
     if (texture.image) {
       const img = texture.image as HTMLImageElement;
       if (img.width && img.height) {
+        // Keep the photo's true proportions at a fixed height that hangs from the hanger
         const aspect = img.width / img.height;
-        const targetHeight = 1.95;
-        const calculatedWidth = Math.min(Math.max(targetHeight * aspect, 0.85), 1.85);
-        setDimensions([calculatedWidth, targetHeight]);
+        const calculatedWidth = Math.min(Math.max(PHOTO_HEIGHT * aspect, 0.85), 1.85);
+        setDimensions([calculatedWidth, PHOTO_HEIGHT]);
       }
     }
     texture.needsUpdate = true;
@@ -331,13 +345,14 @@ function TexturedDressPlane({
       }}
     >
       <planeGeometry args={dimensions} />
-      <meshStandardMaterial
+      {/* Unlit basic material: the photo keeps its exact, vivid colors instead of
+          being re-lit by the studio lights, which is what washed fabrics out */}
+      <meshBasicMaterial
         map={texture}
+        color="#ffffff"
         transparent={true}
         alphaTest={0.05}
         toneMapped={false}
-        roughness={0.65}
-        metalness={0.05}
         side={THREE.DoubleSide}
         depthWrite={true}
       />
@@ -358,7 +373,7 @@ function PlaceholderGarment({
 }) {
   return (
     <RoundedBox
-      args={[1.15, 1.75, 0.14]}
+      args={[1.15, PLACEHOLDER_HEIGHT, 0.14]}
       radius={0.06}
       smoothness={4}
       scale={isSelected ? 1.06 : 1}
@@ -395,6 +410,11 @@ function DressDisplay({
   const meshRef = useRef<THREE.Group>(null);
   const [hovered, setHovered] = useState(false);
 
+  const hasPhoto = !!item.image && item.image.trim() !== "";
+  const garmentHeight = hasPhoto ? PHOTO_HEIGHT : PLACEHOLDER_HEIGHT;
+  // Center the garment so its top edge sits exactly under the gold hanger bar
+  const garmentCenterY = GARMENT_TOP_Y - garmentHeight / 2;
+
   useFrame((state) => {
     if (meshRef.current) {
       const targetRot = isSelected
@@ -414,14 +434,14 @@ function DressDisplay({
         <cylinderGeometry args={[0.022, 0.022, 0.55, 20]} />
         <meshStandardMaterial color="#c5a059" metalness={0.85} roughness={0.2} />
       </mesh>
-      <mesh position={[0, 1.98, 0]} rotation={[0, 0, Math.PI / 2]}>
-        <cylinderGeometry args={[0.018, 0.018, 0.65, 20]} />
+      <mesh position={[0, HANGER_BAR_Y, 0]} rotation={[0, 0, Math.PI / 2]}>
+        <cylinderGeometry args={[HANGER_BAR_RADIUS, HANGER_BAR_RADIUS, 0.65, 20]} />
         <meshStandardMaterial color="#c5a059" metalness={0.85} roughness={0.2} />
       </mesh>
 
       <Float speed={1.6} rotationIntensity={0.04} floatIntensity={0.12}>
-        <group ref={meshRef} position={[0, 0.95, 0]}>
-          {item.image && item.image.trim() !== "" ? (
+        <group ref={meshRef} position={[0, garmentCenterY, 0]}>
+          {hasPhoto ? (
             <Suspense
               fallback={
                 <PlaceholderGarment
@@ -433,7 +453,7 @@ function DressDisplay({
               }
             >
               <TexturedDressPlane
-                imageUrl={item.image}
+                imageUrl={item.image as string}
                 isSelected={isSelected}
                 onSelect={() => onSelect(item)}
                 onHover={setHovered}
@@ -459,7 +479,8 @@ function DressDisplay({
         <meshStandardMaterial color="#c5a059" metalness={0.85} roughness={0.2} />
       </mesh>
 
-      <Html position={[0, -0.05, 0.55]} center distanceFactor={8}>
+      {/* Price badge sits below the hem so it never covers the dress design */}
+      <Html position={[0, -0.2, 0.55]} center distanceFactor={8}>
         <div
           onClick={() => onSelect(item)}
           className={`cursor-pointer select-none px-3.5 py-2 rounded-xl border transition-all duration-200 whitespace-nowrap shadow-md backdrop-blur-md ${
